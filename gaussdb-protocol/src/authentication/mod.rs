@@ -90,6 +90,83 @@ pub fn md5_sha256_hash(password: &str, random_code: &str, salt: &[u8]) -> String
     format!("md5{:x}", md5_result)
 }
 
+/// RFC5802-based SHA256 password authentication (OpenGauss style).
+/// Used when tag=10 has subtype 0 or 2.
+/// Algorithm: PBKDF2-HMAC-SHA1(password, salt, server_iteration) → 32-byte key
+/// → HMAC-SHA256(key, "Client Key") → SHA256(Client Key) → Stored Key
+/// → HMAC-SHA256(Stored Key, token) → XOR with Client Key → hex encode
+pub fn rfc5802_sha256(password: &[u8], random64code: &[u8; 64], token: &[u8; 8], server_iteration: u32) -> Vec<u8> {
+    // Convert random64code (hex ASCII) to raw bytes
+    let salt: Vec<u8> = random64code.chunks(2)
+        .filter_map(|c| {
+            if c.len() == 2 {
+                u8::from_str_radix(std::str::from_utf8(c).unwrap_or("00"), 16).ok()
+            } else { None }
+        })
+        .collect();
+
+    // PBKDF2-HMAC-SHA1
+    let mut salted_password = [0u8; 32];
+    let _ = pbkdf2::pbkdf2::<Hmac<Sha1>>(
+        password,
+        &salt,
+        server_iteration,
+        &mut salted_password,
+    );
+
+    // Client Key = HMAC-SHA256(salted_password, "Client Key")
+    let client_key = {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&salted_password)
+            .expect("HMAC accepts all key sizes");
+        mac.update(b"Client Key");
+        mac.finalize().into_bytes()
+    };
+
+    // Stored Key = SHA256(Client Key)
+    let stored_key = {
+        let mut hasher = Sha256::new();
+        hasher.update(&client_key);
+        hasher.finalize()
+    };
+
+    // Convert token (hex ASCII) to raw bytes
+    let token_bytes: Vec<u8> = token.chunks(2)
+        .filter_map(|c| {
+            if c.len() == 2 {
+                u8::from_str_radix(std::str::from_utf8(c).unwrap_or("00"), 16).ok()
+            } else { None }
+        })
+        .collect();
+
+    // HMAC-SHA256(stored_key, token_bytes)
+    let hmac_result = {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&stored_key[..])
+            .expect("HMAC accepts all key sizes");
+        mac.update(&token_bytes);
+        mac.finalize().into_bytes()
+    };
+
+    // XOR hmac_result ^ client_key
+    let h: Vec<u8> = hmac_result.iter()
+        .zip(client_key.iter())
+        .map(|(a, b)| a ^ b)
+        .collect();
+
+    // Hex encode result
+    h.iter().flat_map(|b| {
+        let high = (b >> 4) & 0xf;
+        let low = b & 0xf;
+        [to_hex_char(high), to_hex_char(low)]
+    }).collect()
+}
+
+fn to_hex_char(n: u8) -> u8 {
+    match n {
+        0..=9 => b'0' + n,
+        _ => b'a' + (n - 10),
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;

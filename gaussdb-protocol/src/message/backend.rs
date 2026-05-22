@@ -206,7 +206,9 @@ impl Message {
                 let storage = buf.read_all();
                 Message::NoticeResponse(NoticeResponseBody { storage })
             }
-            AUTHENTICATION_TAG => match buf.read_i32::<BigEndian>()? {
+            AUTHENTICATION_TAG => {
+                let auth_type = buf.read_i32::<BigEndian>()?;
+                match auth_type {
                 0 => Message::AuthenticationOk,
                 2 => Message::AuthenticationKerberosV5,
                 3 => Message::AuthenticationCleartextPassword,
@@ -235,8 +237,41 @@ impl Message {
                 }
                 9 => Message::AuthenticationSspi,
                 10 => {
-                    let storage = buf.read_all();
-                    Message::AuthenticationSasl(AuthenticationSaslBody(storage))
+                    // GaussDB/OpenGauss custom: tag 10 may be custom SHA256 auth.
+                    // Check first 4 bytes: if 0|2=SHA256, 1=MD5. Otherwise SASL.
+                    let peek = buf.slice();
+                    if peek.len() >= 4 {
+                        let subtype = i32::from_be_bytes([peek[0], peek[1], peek[2], peek[3]]);
+                        match subtype {
+                            0 | 2 => {
+                                let _subtype = buf.read_i32::<BigEndian>()?;
+                                let mut random64code = [0; 64];
+                                buf.read_exact(&mut random64code)?;
+                                let mut token = [0; 8];
+                                buf.read_exact(&mut token)?;
+                                let mut server_iteration = [0; 4];
+                                buf.read_exact(&mut server_iteration)?;
+                                let mut storage = BytesMut::with_capacity(76);
+                                storage.extend_from_slice(&random64code);
+                                storage.extend_from_slice(&token);
+                                storage.extend_from_slice(&server_iteration);
+                                Message::AuthenticationSha256Password(AuthenticationSha256PasswordBody(storage.freeze()))
+                            }
+                            1 => {
+                                let _subtype = buf.read_i32::<BigEndian>()?;
+                                let mut salt = [0; 4];
+                                buf.read_exact(&mut salt)?;
+                                Message::AuthenticationMd5Password(AuthenticationMd5PasswordBody { salt })
+                            }
+                            _ => {
+                                let storage = buf.read_all();
+                                Message::AuthenticationSasl(AuthenticationSaslBody(storage))
+                            }
+                        }
+                    } else {
+                        let storage = buf.read_all();
+                        Message::AuthenticationSasl(AuthenticationSaslBody(storage))
+                    }
                 }
                 11 => {
                     let storage = buf.read_all();
@@ -252,6 +287,7 @@ impl Message {
                         format!("unknown authentication tag `{}`", tag),
                     ));
                 }
+            }
             },
             PORTAL_SUSPENDED_TAG => Message::PortalSuspended,
             PARAMETER_STATUS_TAG => {

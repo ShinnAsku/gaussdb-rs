@@ -196,13 +196,29 @@ where
         Some(Message::AuthenticationSha256Password(body)) => {
             can_skip_channel_binding(config)?;
 
+            let user = config
+                .user
+                .as_ref()
+                .ok_or_else(|| Error::config("user missing".into()))?;
             let pass = config
                 .password
                 .as_ref()
                 .ok_or_else(|| Error::config("password missing".into()))?;
 
-            let output = authentication::sha256_hash(user.as_bytes(), pass, body.salt());
-            authenticate_password(stream, output.as_bytes()).await?;
+            let salt = body.salt();
+            let output = if salt.len() >= 76 {
+                // Tag 10 subtype 0/2: structured RFC5802 body (64+8+4 bytes)
+                let mut random64code = [0u8; 64];
+                random64code.copy_from_slice(&salt[0..64]);
+                let mut token = [0u8; 8];
+                token.copy_from_slice(&salt[64..72]);
+                let server_iteration = u32::from_be_bytes([salt[72], salt[73], salt[74], salt[75]]);
+                authentication::rfc5802_sha256(pass, &random64code, &token, server_iteration)
+            } else {
+                // Tag 13: simple SHA256 hash
+                authentication::sha256_hash(user.as_bytes(), pass, salt).into_bytes()
+            };
+            authenticate_password(stream, &output).await?;
         }
         Some(Message::AuthenticationMd5Sha256Password(body)) => {
             can_skip_channel_binding(config)?;
